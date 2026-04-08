@@ -1,0 +1,6 @@
+.env
+.conda/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
