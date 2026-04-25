@@ -8,6 +8,7 @@ let currentMode  = "human";
 let isRecording  = false;
 let isProcessing = false;
 let isPlaying    = false;
+let processingSince = 0;
 
 let mediaRecorder  = null;
 let audioChunks    = [];
@@ -36,8 +37,18 @@ let loadedContextFiles = [];
 // Bot-to-bot
 let botConversationActive = false;
 
+const API_TIMEOUT_MS = 45000;
+
 // ── Init ────────────────────────────────────────────────────────────────────
 document.addEventListener("DOMContentLoaded", () => setStatus("ready", "Ready"));
+setInterval(() => {
+  const btn = document.getElementById("record-btn");
+  if (!btn) return;
+  // Safety net: never leave mic disabled when app is idle.
+  if (!isRecording && !isProcessing && !isPlaying) {
+    btn.removeAttribute("disabled");
+  }
+}, 1000);
 
 // ── Mode toggle ─────────────────────────────────────────────────────────────
 function setMode(mode) {
@@ -140,22 +151,29 @@ function removeThinkingBubble() {
 }
 
 // ── Audio playback ───────────────────────────────────────────────────────────
-function playAudioB64(b64) {
+function playAudioB64(b64, mimeType = "audio/mpeg") {
   return new Promise((resolve) => {
     if (currentAudio) { currentAudio.pause(); currentAudio = null; }
-    const audio = new Audio("data:audio/mpeg;base64," + b64);
+    const audio = new Audio(`data:${mimeType};base64,${b64}`);
     currentAudio = audio;
     isPlaying = true;
     setStatus("speaking", "Speaking…");
     document.getElementById("record-btn")?.setAttribute("disabled", "true");
 
+    let finished = false;
     const done = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(failsafeTimer);
       currentAudio = null;
       isPlaying = false;
       setStatus("ready", "Ready");
       document.getElementById("record-btn")?.removeAttribute("disabled");
       resolve();
     };
+    // Some browsers/codecs can fail silently and never fire ended/error.
+    // This prevents the mic button from getting permanently locked.
+    const failsafeTimer = setTimeout(done, 20000);
     audio.onended = done;
     audio.onerror = done;
     audio.play().catch(done);
@@ -246,12 +264,36 @@ function stopVAD() {
 
 // ── Recording ─────────────────────────────────────────────────────────────────
 async function toggleRecording() {
-  if (isProcessing || isPlaying) return;
+  // Recover from stale disabled state if playback already ended.
+  if (!isPlaying && !isProcessing) {
+    document.getElementById("record-btn")?.removeAttribute("disabled");
+  }
+  // Recover stale stuck states.
+  if (isPlaying && !currentAudio) isPlaying = false;
+  if (isProcessing && processingSince && (Date.now() - processingSince > API_TIMEOUT_MS + 5000)) {
+    isProcessing = false;
+    removeThinkingBubble();
+    setStatus("ready", "Ready");
+  }
+
+  if (isProcessing) {
+    toast("Still processing previous request…", "info", 1200);
+    return;
+  }
+  if (isPlaying) {
+    toast("Wait for playback to finish…", "info", 1200);
+    return;
+  }
   isRecording ? stopRecording() : await startRecording();
 }
 
 async function startRecording() {
   try {
+    if (!window.isSecureContext) {
+      toast("Microphone requires HTTPS or localhost. Open via 127.0.0.1:8080.", "error", 5000);
+      setStatus("ready", "Mic blocked: insecure origin");
+      return;
+    }
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks  = [];
     mediaRecorder = new MediaRecorder(stream, { mimeType: bestMimeType() });
@@ -296,6 +338,7 @@ function bestMimeType() {
 // ── Send voice message ────────────────────────────────────────────────────────
 async function sendVoiceMessage(audioBlob) {
   isProcessing = true;
+  processingSince = Date.now();
   const cfg = getCharConfig(1);
   setStatus("thinking", "Transcribing…");
   addThinkingBubble(cfg.name, "bot1");
@@ -309,16 +352,26 @@ async function sendVoiceMessage(audioBlob) {
   form.append("tts_voice",      cfg.voice);
   form.append("tts_quality",    cfg.quality);
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
   try {
     setStatus("thinking", "Thinking…");
-    const res  = await fetch("/api/voice-chat", { method: "POST", body: form });
-    const data = await res.json();
+    const res = await fetch("/api/voice-chat", {
+      method: "POST",
+      body: form,
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text || `Server error (${res.status})` };
+    }
 
     if (!res.ok || data.error) {
       removeThinkingBubble();
       toast(data.error || "Something went wrong.", "error");
-      isProcessing = false;
-      setStatus("ready", "Ready");
       return;
     }
 
@@ -326,15 +379,23 @@ async function sendVoiceMessage(audioBlob) {
     removeThinkingBubble();
     addMessage(cfg.name, data.response_text, "bot1");
 
-    isProcessing = false;
-    await playAudioB64(data.audio_b64);
+    isProcessing = false; // allow mic unlock while audio is playing
+    await playAudioB64(data.audio_b64, data.audio_mime || "audio/mpeg");
 
   } catch (err) {
     removeThinkingBubble();
-    toast("Network error — check your connection.", "error");
+    if (err?.name === "AbortError") {
+      toast("Request timed out. Try again.", "error");
+    } else {
+      toast("Network error — check your connection.", "error");
+    }
     console.error(err);
+  } finally {
+    clearTimeout(timeoutId);
     isProcessing = false;
-    setStatus("ready", "Ready");
+    processingSince = 0;
+    if (!isPlaying) setStatus("ready", "Ready");
+    document.getElementById("record-btn")?.removeAttribute("disabled");
   }
 }
 
@@ -358,7 +419,7 @@ async function startBotConversation() {
   try {
     const starter = await apiBotTurn("b1", c1, "", true);
     addMessage(c1.name, starter.text, "bot1");
-    await playAudioB64(starter.audio_b64);
+    await playAudioB64(starter.audio_b64, starter.audio_mime || "audio/mpeg");
 
     let lastText    = starter.text;
     let activeBotId = "b2";
@@ -379,7 +440,7 @@ async function startBotConversation() {
       if (!botConversationActive) break;
 
       addMessage(cfg.name, turn.text, role);
-      await playAudioB64(turn.audio_b64);
+      await playAudioB64(turn.audio_b64, turn.audio_mime || "audio/mpeg");
 
       lastText    = turn.text;
       activeBotId = activeBotId === "b1" ? "b2" : "b1";
@@ -403,6 +464,8 @@ function stopBotConversation(announce = true) {
 }
 
 async function apiBotTurn(botId, cfg, message, isStarter) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
   const res = await fetch("/api/bot-turn", {
     method:  "POST",
     headers: { "Content-Type": "application/json" },
@@ -417,8 +480,15 @@ async function apiBotTurn(botId, cfg, message, isStarter) {
       message,
       is_starter:     isStarter,
     }),
-  });
-  const data = await res.json();
+    signal: controller.signal,
+  }).finally(() => clearTimeout(timeoutId));
+  const text = await res.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text || `Server error (${res.status})` };
+  }
   if (!res.ok || data.error) throw new Error(data.error || "API error");
   return data;
 }

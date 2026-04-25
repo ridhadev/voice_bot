@@ -7,6 +7,7 @@ A voice-enabled chatbot web app powered entirely by OpenAI APIs.
 - **Voice input** → OpenAI Whisper transcribes your speech
 - **AI responses** → GPT-4o generates in-character replies
 - **Voice output** → OpenAI TTS speaks the response aloud
+- **Custom cloned voice** → select `Custom` voice to route TTS through Cartesia
 - **Character Studio** — define any persona with a name, personality description, and voice
 - **Knowledge Context** — upload `.txt`, `.pdf`, `.md`, or `.docx` files; the bot answers questions using that knowledge
 - **Bot-to-Bot Mode** — configure two characters and watch them hold a full spoken conversation autonomously
@@ -35,6 +36,13 @@ cp .env.example .env
 `.env`:
 ```
 OPENAI_API_KEY=sk-...your-key-here...
+CARTESIA_API_KEY=sk_car_...your-cartesia-key...
+CARTESIA_VOICE_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+# Optional:
+# CARTESIA_MODEL_ID=sonic-2
+# CARTESIA_VERSION=2025-04-16
+# OPENAI_USE_SYSTEM_PROXY=0
+# CARTESIA_USE_SYSTEM_PROXY=0
 ```
 
 ### 4. Run

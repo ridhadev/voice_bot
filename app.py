@@ -1,6 +1,9 @@
 import os
 import base64
 import tempfile
+import json
+import urllib.request
+import urllib.error
 from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
 from openai import OpenAI
@@ -11,7 +14,28 @@ load_dotenv()
 
 app = Flask(__name__)
 CORS(app)
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+
+def env_flag(name: str, default: str = "0") -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def build_openai_client() -> OpenAI:
+    # Proxy misconfiguration can intermittently break OpenAI calls with ProxyError 403.
+    # Default to bypassing system proxy unless explicitly enabled.
+    if env_flag("OPENAI_USE_SYSTEM_PROXY", "0"):
+        return OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=60, max_retries=2)
+
+    import httpx
+    return OpenAI(
+        api_key=os.getenv("OPENAI_API_KEY"),
+        timeout=60,
+        max_retries=2,
+        http_client=httpx.Client(timeout=60, trust_env=False),
+    )
+
+
+client = build_openai_client()
 
 # In-memory stores (keyed by session_id)
 context_store: dict[str, str] = {}          # factual knowledge files
@@ -93,6 +117,65 @@ def get_or_create_history(session_key: str) -> list:
 def append_to_store(store: dict, key: str, new_text: str) -> None:
     existing = store.get(key, "")
     store[key] = (existing + "\n\n" + new_text).strip() if existing else new_text
+
+
+def synthesize_speech(input_text: str, tts_voice: str, tts_quality: str) -> tuple[bytes, str]:
+    if tts_voice == "custom":
+        cartesia_api_key = os.getenv("CARTESIA_API_KEY", "")
+        cartesia_voice_id = os.getenv("CARTESIA_VOICE_ID", "")
+        cartesia_version = os.getenv("CARTESIA_VERSION", "2025-04-16")
+        cartesia_model_id = os.getenv("CARTESIA_MODEL_ID", "sonic-2")
+
+        if not cartesia_api_key:
+            raise ValueError("CARTESIA_API_KEY is missing for custom voice synthesis.")
+        if not cartesia_voice_id:
+            raise ValueError("CARTESIA_VOICE_ID is missing for custom voice synthesis.")
+
+        payload = {
+            "model_id": cartesia_model_id,
+            "transcript": input_text,
+            "voice": {"mode": "id", "id": cartesia_voice_id},
+            "output_format": {
+                "container": "wav",
+                "encoding": "pcm_f32le",
+                "sample_rate": 44100
+            }
+        }
+
+        req = urllib.request.Request(
+            url="https://api.cartesia.ai/tts/bytes",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {cartesia_api_key}",
+                "Cartesia-Version": cartesia_version,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+
+        try:
+            use_system_proxy = env_flag("CARTESIA_USE_SYSTEM_PROXY", "0")
+            if use_system_proxy:
+                resp = urllib.request.urlopen(req, timeout=60)
+            else:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                resp = opener.open(req, timeout=60)
+
+            with resp:
+                return resp.read(), "audio/wav"
+        except urllib.error.HTTPError as e:
+            details = e.read().decode("utf-8", errors="ignore")
+            raise ValueError(f"Cartesia TTS HTTP {e.code}: {details}") from e
+        except urllib.error.URLError as e:
+            raise ValueError(f"Cartesia TTS network error: {e.reason}") from e
+
+    tts_resp = client.audio.speech.create(model=tts_quality, voice=tts_voice, input=input_text)
+    return tts_resp.content, "audio/mpeg"
+
+
+def format_server_error(prefix: str, err: Exception) -> str:
+    details = str(err).strip() or err.__class__.__name__
+    return f"{prefix}: {details}"
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +274,8 @@ def voice_chat():
                 model="whisper-1", file=f, response_format="text"
             )
         user_text = transcript if isinstance(transcript, str) else transcript.text
+    except Exception as e:
+        return jsonify({"error": format_server_error("Transcription failed", e)}), 502
     finally:
         os.unlink(tmp_path)
 
@@ -204,17 +289,25 @@ def voice_chat():
     system_prompt = build_system_prompt(character_name, character_tone, session_id, char_id)
     messages = [{"role": "system", "content": system_prompt}] + history[-20:]
 
-    completion = client.chat.completions.create(model="gpt-4o", messages=messages)
-    assistant_text = completion.choices[0].message.content
+    try:
+        completion = client.chat.completions.create(model="gpt-4o", messages=messages)
+        assistant_text = completion.choices[0].message.content
+    except Exception as e:
+        return jsonify({"error": format_server_error("Chat generation failed", e)}), 502
+
     history.append({"role": "assistant", "content": assistant_text})
 
-    tts_resp   = client.audio.speech.create(model=tts_quality, voice=tts_voice, input=assistant_text)
-    audio_b64  = base64.b64encode(tts_resp.content).decode("utf-8")
+    try:
+        audio_bytes, audio_mime = synthesize_speech(assistant_text, tts_voice, tts_quality)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 500
+    audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
 
     return jsonify({
         "transcript":    user_text,
         "response_text": assistant_text,
         "audio_b64":     audio_b64,
+        "audio_mime":    audio_mime,
     })
 
 
@@ -247,16 +340,24 @@ def bot_turn():
         history.append({"role": "user", "content": incoming})
         messages = [{"role": "system", "content": system_prompt}] + history[-20:]
 
-    completion = client.chat.completions.create(model="gpt-4o", messages=messages)
-    assistant_text = completion.choices[0].message.content
+    try:
+        completion = client.chat.completions.create(model="gpt-4o", messages=messages)
+        assistant_text = completion.choices[0].message.content
+    except Exception as e:
+        return jsonify({"error": format_server_error("Chat generation failed", e)}), 502
+
     get_or_create_history(session_key).append({"role": "assistant", "content": assistant_text})
 
-    tts_resp  = client.audio.speech.create(model=tts_quality, voice=tts_voice, input=assistant_text)
-    audio_b64 = base64.b64encode(tts_resp.content).decode("utf-8")
+    try:
+        audio_bytes, audio_mime = synthesize_speech(assistant_text, tts_voice, tts_quality)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 500
+    audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
 
     return jsonify({
         "text":           assistant_text,
         "audio_b64":      audio_b64,
+        "audio_mime":     audio_mime,
         "character_name": character_name,
     })
 
